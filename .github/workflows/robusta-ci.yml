@@ -1,0 +1,270 @@
+name: Robusta Ecosystem CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of robusta to compare with main
+        type: string
+        default: main
+      issue-number:
+        description: Pull request of robusta to report to
+        type: string
+      comment-id:
+        description: Comment on that pull request to replace with the result
+        type: string
+  schedule:
+    - cron: "30 1,7,13,19 * * *"
+  pull_request:
+    types: [opened, synchronize]
+    paths-ignore: ["**/*.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md"]
+
+permissions: {}
+
+env:
+  # Only a run started by hand has inputs
+  REF: ${{ inputs.ref || 'main' }}
+
+jobs:
+  acknowledge:
+    name: Acknowledge
+    if: inputs.comment-id
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: robusta
+          permission-pull-requests: write
+
+      - uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: robusta-rs/robusta
+          comment-id: ${{ inputs.comment-id }}
+          reactions: eyes
+
+  build:
+    name: Build ${{ matrix.build }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        build: [main, ref]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: robusta-rs/robusta
+          ref: ${{ matrix.build == 'main' && 'main' || env.REF }}
+          persist-credentials: false
+
+      - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
+        with:
+          save-cache: ${{ matrix.build == 'main' && github.ref_name == 'main' }}
+
+      # These builds also crash where a debug assertion fails or formatting loses code
+      - run: cargo build --release --locked --bin robusta --features detect_code_removal
+        env:
+          RUSTFLAGS: -C debug-assertions=true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: robusta-${{ matrix.build }}
+          path: target/release/robusta
+          if-no-files-found: error
+
+  projects:
+    name: Read projects
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
+      - id: read
+        run: echo "matrix=$(jq --compact-output . robusta-matrix.json)" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test ${{ matrix.repository }}
+    needs: [build, projects]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.projects.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: project
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: project
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: builds
+
+      # An artifact loses its executable bit
+      - name: Install builds
+        run: |
+          for build in main ref; do
+            install -D -m 755 "../builds/robusta-$build/robusta" "$RUNNER_TEMP/$build/robusta"
+          done
+
+      - name: Install latest release
+        run: curl -fsSL https://robusta.rs/install.sh | ROBUSTA_INSTALL_DIR="$RUNNER_TEMP/latest" sh
+
+      # Each build starts from the project's own source. Its exit code and the
+      # Git tree of what it wrote are kept for the steps below.
+      - name: Run latest
+        id: latest
+        run: &run |
+          PATH="$RUNNER_TEMP/$BUILD:$PATH"
+          code=0
+          ${{ matrix.command }} || code=$?
+          git add --all
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          git reset --hard --quiet
+        env:
+          BUILD: latest
+
+      - name: Run main
+        id: main
+        if: ${{ !cancelled() }}
+        run: *run
+        env:
+          BUILD: main
+
+      - name: Run ref
+        id: ref
+        if: ${{ !cancelled() }}
+        run: *run
+        env:
+          BUILD: ref
+
+      # The report job reads which of these steps ran. A crash ends the process
+      # with a signal, which the shell reports as 128 or more.
+      - name: Latest crashed
+        if: ${{ !cancelled() && steps.latest.outputs.code >= 128 }}
+        run: exit 1
+
+      - name: Latest failed
+        if: ${{ !cancelled() && steps.latest.outputs.code > 0 && steps.latest.outputs.code < 128 }}
+        run: exit 1
+
+      - name: Main crashed
+        if: ${{ !cancelled() && steps.main.outputs.code >= 128 }}
+        run: exit 1
+
+      - name: Main failed
+        if: ${{ !cancelled() && steps.main.outputs.code > 0 && steps.main.outputs.code < 128 }}
+        run: exit 1
+
+      # Passes: until the next release, main is expected to differ
+      - name: Main differs from latest
+        if: ${{ !cancelled() && steps.latest.outputs.tree && steps.main.outputs.tree != steps.latest.outputs.tree }}
+        run: git --no-pager diff "$LATEST" "$MAIN"
+        env:
+          LATEST: ${{ steps.latest.outputs.tree }}
+          MAIN: ${{ steps.main.outputs.tree }}
+
+      - name: Ref crashed
+        if: ${{ !cancelled() && steps.ref.outputs.code >= 128 }}
+        run: exit 1
+
+      - name: Ref failed
+        if: ${{ !cancelled() && steps.ref.outputs.code > 0 && steps.ref.outputs.code < 128 }}
+        run: exit 1
+
+      - name: Ref differs from main
+        if: ${{ !cancelled() && steps.ref.outputs.tree != steps.main.outputs.tree }}
+        run: git --no-pager diff --exit-code "$MAIN" "$REF"
+        env:
+          MAIN: ${{ steps.main.outputs.tree }}
+          REF: ${{ steps.ref.outputs.tree }}
+
+  report:
+    name: Report
+    needs: test
+    # A cancelled run still has a comment to replace
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        id: table
+        with:
+          result-encoding: string
+          script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo,
+              run_id: context.runId,
+            });
+
+            // For each build, the steps that report a problem, worst first
+            const problems = {
+              latest: { "Latest crashed": "💥", "Latest failed": "⚠️" },
+              main: { "Main crashed": "💥", "Main failed": "⚠️", "Main differs from latest": "🟨" },
+              ref: { "Ref crashed": "💥", "Ref failed": "⚠️", "Ref differs from main": "❌" },
+            };
+            const cell = (job, build) => {
+              const conclusion = (name) => job.steps.find((step) => step.name === name)?.conclusion;
+              // A crash or error of the build does not fail this step, a failed checkout does
+              if (job.conclusion === "cancelled" || conclusion(`Run ${build}`) !== "success") return "❔";
+              const problem = Object.keys(problems[build]).find((name) =>
+                ["success", "failure"].includes(conclusion(name)),
+              );
+              return problem ? problems[build][problem] : "✅";
+            };
+
+            const rows = jobs
+              .filter((job) => job.name.startsWith("Test "))
+              .map((job) => {
+                const cells = Object.keys(problems).map((build) => cell(job, build));
+                return `| [${job.name.slice("Test ".length)}](${job.html_url}) | ${cells.join(" | ")} |`;
+              });
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const report = [
+              `## [Robusta Ecosystem CI](${run})`,
+              "",
+              `| Project | latest release | main | \`${process.env.REF}\` |`,
+              "| --- | :-: | :-: | :-: |",
+              ...rows,
+              "",
+              "💥 crashed · ⚠️ exited with an error · ❌ output differs from `main` · " +
+                "🟨 output differs from the latest release · ❔ no result",
+            ].join("\n");
+
+            await core.summary.addRaw(report).write();
+            return report;
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        if: inputs.comment-id
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: robusta
+          permission-pull-requests: write
+
+      - uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5
+        if: inputs.comment-id
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: robusta-rs/robusta
+          issue-number: ${{ inputs.issue-number }}
+          comment-id: ${{ inputs.comment-id }}
+          body: ${{ steps.table.outputs.result }}
+          edit-mode: replace
