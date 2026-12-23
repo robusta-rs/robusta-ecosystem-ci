@@ -74,7 +74,7 @@ jobs:
           - name: main
             ref: main
           - name: ref
-            ref: ${{ inputs.ref || 'robusta_v0.2.0' }}
+            ref: ${{ inputs.ref || 'main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -244,7 +244,7 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ matrix.path }}
         env:
-          ROBUSTA_REF: ${{ inputs.ref || 'robusta_v0.2.0' }}
+          ROBUSTA_REF: ${{ inputs.ref || 'main' }}
           MAIN_TREE: ${{ steps.save-main.outputs.tree }}
           MAIN_EXIT: ${{ steps.run-main.outputs.exit-code }}
           REF_TREE: ${{ steps.save-ref.outputs.tree }}
@@ -336,7 +336,7 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         id: script
         env:
-          INPUT_REF: ${{ inputs.ref || 'robusta_v0.2.0' }}
+          INPUT_REF: ${{ inputs.ref || 'main' }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           result-encoding: string
