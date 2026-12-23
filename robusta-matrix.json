@@ -1,0 +1,38 @@
+[
+  {
+    "repository": "apache/commons-lang",
+    "ref": "54dd09a3ad7f601d4574ce43f8a2c6c93a531ae9",
+    "path": "commons-lang",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet"
+  },
+  {
+    "repository": "javaparser/javaparser",
+    "ref": "53663eaa298afcbde90ae6a091bcd449369aa7b5",
+    "path": "javaparser",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet --ignore-pattern '**/src/test/resources'"
+  },
+  {
+    "repository": "google/google-java-format",
+    "ref": "d7482b7b81ea697b5f1808e9d9d45c0374d14b3a",
+    "path": "google-java-format",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet"
+  },
+  {
+    "repository": "google/error-prone",
+    "ref": "3f8f25582d0fb577509fffe272ff70e2256e9663",
+    "path": "error-prone",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet"
+  },
+  {
+    "repository": "trinodb/trino",
+    "ref": "c600f7f9b44ae5b5b78426a083ad40b20e23f33e",
+    "path": "trino",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet"
+  },
+  {
+    "repository": "eclipse-jdt/eclipse.jdt.core",
+    "ref": "e53053345c8585f775a30a927504c5245ef3cf10",
+    "path": "eclipse.jdt.core",
+    "command": "robusta check --fix --unsafe-fixes -W all --quiet --ignore-pattern 'org.eclipse.jdt.core.tests.model/workspace' --ignore-pattern 'org.eclipse.jdt.compiler.apt.tests/resources'"
+  }
+]

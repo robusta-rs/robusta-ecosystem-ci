@@ -1,0 +1,11 @@
+{
+  "name": "robusta-ecosystem-ci",
+  "private": true,
+  "description": "Runs Robusta on real Java projects",
+  "type": "module",
+  "scripts": {
+    "clone": "node bin/clone.js",
+    "test": "node bin/test.js",
+    "lint": "npx --yes oxlint@latest"
+  }
+}
