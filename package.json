@@ -1,0 +1,14 @@
+{
+    "name": "robusta-ecosystem-ci",
+    "version": "0.0.0",
+    "description": "Integration tests against other projects using robusta",
+    "private": true,
+    "main": "test.js",
+    "type": "commonjs",
+    "scripts": {
+        "clone": "node bin/clone.js",
+        "test": "RUST_BACKTRACE=1 node bin/test.js",
+        "reset": "node bin/reset.js",
+        "lint": "npx oxlint@latest ."
+    }
+}

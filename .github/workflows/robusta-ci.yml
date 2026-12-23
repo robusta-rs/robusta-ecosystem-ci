@@ -1,0 +1,417 @@
+name: robusta ecosystem ci
+
+on:
+  schedule:
+    - cron: "30 1,7,13,19 * * *" # Every 6 hours.
+  pull_request:
+    types: [opened, synchronize]
+    paths-ignore:
+      - "**/*.md"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+    inputs: # for create comment action https://github.com/peter-evans/create-or-update-comment?tab=readme-ov-file#action-inputs
+      issue-number:
+        required: false
+        type: string
+        description: "The issue or pull request number to comment on."
+      comment-id:
+        required: false
+        type: string
+        description: "The ID of an existing comment to update."
+      ref:
+        required: false
+        type: string
+        default: "main"
+        description: "The git ref to build robusta from."
+
+permissions: {}
+
+jobs:
+  reply:
+    name: Reply
+    if: ${{ inputs.issue-number && inputs.comment-id }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          owner: robusta-rs
+          repositories: |
+            ${{ github.event.repository.name }}
+            robusta
+
+      - uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: robusta-rs/robusta
+          issue-number: ${{ inputs.issue-number }}
+          comment-id: ${{ inputs.comment-id }}
+          reactions: eyes
+
+  # Build robusta twice: from `main` (baseline) and from the ref under test.
+  # Comparing ref against a main-built baseline (instead of robusta@latest) keeps
+  # merged-but-unreleased changes out of PR diffs.
+  # When ref is not given, both builds are identical and the ref phase is a no-op check.
+  build:
+    name: Build (${{ matrix.name }})
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    strategy:
+      # Default fail-fast: the test job needs BOTH artifacts, so if one build
+      # fails there is no point finishing the other.
+      matrix:
+        include:
+          - name: main
+            ref: main
+          - name: ref
+            ref: ${{ inputs.ref || 'main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: robusta-rs/robusta
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
+        with:
+          save-cache: ${{ github.ref_name == 'main' && matrix.name == 'main' }}
+
+      - run: cargo build --release --locked --bin robusta --features detect_code_removal
+        env:
+          RUSTFLAGS: "-C debug-assertions=true"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          if-no-files-found: error
+          name: robusta-${{ matrix.name }}
+          path: ./target/release/robusta
+
+  checkout:
+    name: Read robusta-matrix.json
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.setmatrix.outputs.content }}
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
+      - id: setmatrix
+        uses: jaywcjlove/github-action-read-file@c50cc45a16e8a285a7c7c2909748d4ab2333061e # main
+        with:
+          localfile: ./robusta-matrix.json
+
+  test:
+    needs: checkout
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.checkout.outputs.matrix) }}
+    name: Test ${{ matrix.repository }}
+    steps:
+      - name: Clone ${{ matrix.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: ${{ matrix.path }}
+          persist-credentials: false
+          show-progress: false
+
+      # Downloads each artifact into its own directory: `robusta-main/` and `robusta-ref/`
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: robusta-*
+
+      # Each phase installs its build here, over the one before it.
+      - name: Configure PATH for robusta
+        run: |
+          mkdir robusta-bin
+          echo "$GITHUB_WORKSPACE/robusta-bin" >> "$GITHUB_PATH"
+
+      # --- Phase 1: robusta@latest (informational: fails the job only when it could not be installed, panicked or errored) ---
+      - name: Install robusta@latest
+        id: install-latest
+        continue-on-error: true
+        # Unlike the default shell, `bash` fails when `curl` does.
+        shell: bash
+        run: curl -fsSL https://robusta.rs/install.sh | ROBUSTA_INSTALL_DIR="$GITHUB_WORKSPACE/robusta-bin" sh
+
+      # robusta itself exits with 1 or 2 on errors; a panic (`panic = "abort"` build)
+      # dies by signal, so exit code >= 128 (134 = SIGABRT) means a panic.
+      - name: Run robusta@latest
+        id: run-latest
+        if: steps.install-latest.outcome == 'success'
+        working-directory: ${{ matrix.path }}
+        continue-on-error: true
+        run: |
+          ${{ matrix.command }} || EXIT_CODE=$?
+          echo "exit-code=${EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
+          exit "${EXIT_CODE:-0}"
+
+      # The projects are not formatted with robusta, so a diff from the repository holds nearly every file.
+      # Each phase saves its output as a Git tree instead, and the trees are compared with each other.
+      - name: Save output (robusta@latest)
+        id: save-latest
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        run: |
+          git add --all
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          git reset --hard --quiet
+
+      # --- Phase 2: main-built robusta — release preview (informational: fails the job only when it panicked, or errored on scheduled/push runs) ---
+      - name: Install robusta (main)
+        if: ${{ !cancelled() }}
+        # `actions/upload-artifact` strips the POSIX executable bit, so restore it.
+        run: install -m 755 robusta-main/robusta robusta-bin/robusta
+
+      - name: Run robusta (main)
+        id: run-main
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        continue-on-error: true
+        run: |
+          ${{ matrix.command }} || EXIT_CODE=$?
+          echo "exit-code=${EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
+          exit "${EXIT_CODE:-0}"
+
+      - name: Save output (main)
+        id: save-main
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        run: |
+          git add --all
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          git reset --hard --quiet
+
+      # Differences here are merged-but-unreleased changes; expected between releases.
+      # Surfaced as a note (see summary steps below).
+      - name: Check diff (main vs robusta@latest)
+        id: check-main
+        if: ${{ !cancelled() && steps.install-latest.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: ${{ matrix.path }}
+        env:
+          LATEST_TREE: ${{ steps.save-latest.outputs.tree }}
+          LATEST_EXIT: ${{ steps.run-latest.outputs.exit-code }}
+          MAIN_TREE: ${{ steps.save-main.outputs.tree }}
+          MAIN_EXIT: ${{ steps.run-main.outputs.exit-code }}
+        run: |
+          if [ "$MAIN_EXIT" != "$LATEST_EXIT" ]; then
+            echo "robusta (main) exit code ($MAIN_EXIT) differs from robusta@latest ($LATEST_EXIT)."
+            exit 1
+          fi
+          git --no-pager diff --exit-code "$LATEST_TREE" "$MAIN_TREE"
+
+      # --- Phase 3: ref-built robusta — the changes under test (always fails on difference from main) ---
+      - name: Install robusta (ref)
+        if: ${{ !cancelled() }}
+        run: install -m 755 robusta-ref/robusta robusta-bin/robusta
+
+      - name: Run robusta (ref)
+        id: run-ref
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        continue-on-error: true
+        run: |
+          ${{ matrix.command }} || EXIT_CODE=$?
+          echo "exit-code=${EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
+          exit "${EXIT_CODE:-0}"
+
+      - name: Save output (ref)
+        id: save-ref
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        run: |
+          git add --all
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          git reset --hard --quiet
+
+      - name: Check diff (ref vs main)
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.path }}
+        env:
+          ROBUSTA_REF: ${{ inputs.ref || 'main' }}
+          MAIN_TREE: ${{ steps.save-main.outputs.tree }}
+          MAIN_EXIT: ${{ steps.run-main.outputs.exit-code }}
+          REF_TREE: ${{ steps.save-ref.outputs.tree }}
+          REF_EXIT: ${{ steps.run-ref.outputs.exit-code }}
+        run: |
+          if [ "$REF_EXIT" != "$MAIN_EXIT" ]; then
+            echo "robusta ($ROBUSTA_REF) exit code ($REF_EXIT) differs from main build ($MAIN_EXIT)."
+            exit 1
+          fi
+          git --no-pager diff --exit-code "$MAIN_TREE" "$REF_TREE"
+
+      # --- Summary steps: drive job conclusion and the comment table ---
+      # Not a robusta result (e.g. a download timeout), but nothing was compared against robusta@latest:
+      # fail so that the job can be re-run alone.
+      - name: Fail if robusta@latest not installed
+        if: ${{ !cancelled() && steps.install-latest.outcome != 'success' }}
+        run: |
+          echo "Failing because robusta@latest could not be installed, nothing was compared against it (see Phase 1 above)."
+          exit 1
+
+      - name: Fail if robusta@latest panicked
+        if: ${{ !cancelled() && steps.run-latest.outcome == 'failure' && fromJSON(steps.run-latest.outputs.exit-code) >= 128 }}
+        run: |
+          echo "Failing because robusta@latest panicked during execution (see Phase 1 above)."
+          exit 1
+
+      - name: Fail if robusta@latest errored
+        if: ${{ !cancelled() && steps.run-latest.outcome == 'failure' && fromJSON(steps.run-latest.outputs.exit-code) < 128 }}
+        run: |
+          echo "Failing because robusta@latest exited with an error, e.g. parse error (see Phase 1 above)."
+          exit 1
+
+      - name: Fail if robusta (main) panicked
+        if: ${{ !cancelled() && steps.run-main.outcome == 'failure' && fromJSON(steps.run-main.outputs.exit-code) >= 128 }}
+        run: |
+          echo "Failing because robusta (main) panicked during execution (see Phase 2 above)."
+          exit 1
+
+      # An error on main should only fail runs whose purpose is to watch main (scheduled/push),
+      # not PR runs testing a specific ref.
+      - name: Fail if robusta (main) errored
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push') && steps.run-main.outcome == 'failure' && fromJSON(steps.run-main.outputs.exit-code) < 128 }}
+        run: |
+          echo "Failing because robusta (main) exited with an error, e.g. parse error (see Phase 2 above)."
+          exit 1
+
+      # Visibility marker for the comment table; succeeding here does NOT fail the job.
+      - name: Note robusta (main) differs from robusta@latest
+        if: ${{ !cancelled() && steps.check-main.outcome == 'failure' }}
+        run: |
+          echo "robusta (main) produces different output than robusta@latest."
+          echo "This is expected when merged-but-unreleased changes exist (see Phase 2 above)."
+
+      - name: Fail if robusta (ref) panicked
+        if: ${{ !cancelled() && steps.run-ref.outcome == 'failure' && fromJSON(steps.run-ref.outputs.exit-code) >= 128 }}
+        run: |
+          echo "Failing because robusta (ref) panicked during execution (see Phase 3 above)."
+          exit 1
+
+      # An error in the ref build is a regression only when the main build did not fail the same way.
+      # If both exit with the same code, this falls through to `Check diff (ref vs main)`.
+      - name: Fail if robusta (ref) errored
+        if: ${{ !cancelled() && steps.run-ref.outcome == 'failure' && fromJSON(steps.run-ref.outputs.exit-code) < 128 && steps.run-ref.outputs.exit-code != steps.run-main.outputs.exit-code }}
+        run: |
+          echo "Failing because robusta (ref) exited with an error, e.g. parse error (see Phase 3 above)."
+          exit 1
+
+  comment:
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    name: Reply Comment
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-actions: read
+          owner: robusta-rs
+          repositories: |
+            ${{ github.event.repository.name }}
+            robusta
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        id: script
+        env:
+          INPUT_REF: ${{ inputs.ref || 'main' }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          result-encoding: string
+          script: |
+            const {
+              data: { jobs },
+            } = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const emoji = {
+              success: ":white_check_mark:",
+              failure: ":x:",
+              cancelled: ":stop_button:",
+              skipped: ":white_check_mark:",
+            };
+            const stepConclusion = (job, stepName) => {
+              const step = job.steps?.find((s) => s.name === stepName);
+              // Fail closed: a missing step means a rename in the test job was not mirrored here
+              if (!step) return ":grey_question:";
+              return emoji[step.conclusion] ?? `:grey_question:`;
+            };
+            const phaseConclusion = (job, panicStep, errorStep, diffStep) => {
+              const panic = job.steps?.find((s) => s.name === panicStep);
+              if (panic?.conclusion === "failure") return ":boom:";
+              const error = job.steps?.find((s) => s.name === errorStep);
+              if (error?.conclusion === "failure") return ":warning:";
+              return stepConclusion(job, diffStep);
+            };
+            let result = jobs
+              .filter((job) => job.name.startsWith("Test "))
+              .map((job) => {
+                const suite = job.name.slice(5);
+                const failed = (name) => job.steps?.find((s) => s.name === name)?.conclusion === "failure";
+                const noted = job.steps?.find((s) => s.name === "Note robusta (main) differs from robusta@latest")?.conclusion === "success";
+                // Not installed: Phase 1 is skipped and nothing is compared against it, which must not read as a pass
+                const noLatest = failed("Fail if robusta@latest not installed");
+                // an error on main is not the ref's concern: a PR run shows it as drift (yellow),
+                // and it fails the scheduled runs that watch main
+                const main = failed("Fail if robusta (main) panicked") ? ":boom:"
+                  : failed("Fail if robusta (main) errored") ? ":warning:"
+                  : noted ? ":yellow_square:"
+                  : noLatest ? ":grey_question:"
+                  : emoji.success;
+                return {
+                  suite,
+                  latest: noLatest ? ":grey_question:"
+                    : phaseConclusion(job, "Fail if robusta@latest panicked", "Fail if robusta@latest errored", "Run robusta@latest"),
+                  main,
+                  ref: phaseConclusion(job, "Fail if robusta (ref) panicked", "Fail if robusta (ref) errored", "Check diff (ref vs main)"),
+                  link: job.html_url,
+                };
+              });
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const urlLink = `[Open](${url})`;
+            const ref = process.env.INPUT_REF || "main";
+            const body = `
+            ## [Robusta Ecosystem CI](${urlLink})
+            | suite | robusta@latest | main | ${ref} branch |
+            |-------|:---:|:---:|:---:|
+            ${result.map((r) => `| [${r.suite}](${r.link}) | ${r.latest} | ${r.main} | ${r.ref} |`).join("\n")}
+
+            :boom: = panic, :warning: = error e.g. parse error (main column: only on scheduled/push runs, branch column: only new errors), :x: = diff or exit code mismatch, :yellow_square: = differs from robusta@latest (merged-but-unreleased changes), :grey_question: = robusta@latest could not be installed, nothing compared against it (re-run the job)
+            `;
+            await core.summary.addRaw(body).write();
+            return body;
+
+      - uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5
+        if: ${{ inputs.issue-number && inputs.comment-id }}
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: robusta-rs/robusta
+          issue-number: ${{ inputs.issue-number }}
+          comment-id: ${{ inputs.comment-id }}
+          body: ${{ steps.script.outputs.result }}
+          edit-mode: replace
