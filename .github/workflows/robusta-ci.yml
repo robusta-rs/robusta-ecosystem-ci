@@ -26,7 +26,7 @@ permissions: {}
 
 env:
   # Only a run started by hand has inputs
-  REF: ${{ inputs.ref || 'robusta_v0.2.0' }}
+  REF: ${{ inputs.ref || 'main' }}
 
 jobs:
   acknowledge:
