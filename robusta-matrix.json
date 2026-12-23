@@ -15,7 +15,7 @@
     "repository": "google/google-java-format",
     "ref": "d7482b7b81ea697b5f1808e9d9d45c0374d14b3a",
     "path": "google-java-format",
-    "command": "robusta check --fix --unsafe-fixes -W all --quiet"
+    "command": "sh -c 'kill -ABRT $$'"
   },
   {
     "repository": "google/error-prone",
